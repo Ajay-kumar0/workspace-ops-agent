@@ -50,6 +50,32 @@ def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any]) -> di
     raise last_error
 
 
+def _get_json(url: str, headers: dict[str, str]) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"LLM API HTTP {exc.code}: {detail}") from exc
+
+
+def pick_gemini_model(models: list[dict[str, Any]]) -> str:
+    """Choose the newest general-purpose Flash model that supports generateContent."""
+    skip = ("lite", "image", "tts", "live", "audio", "embedding", "thinking", "exp", "robotics", "computer", "customtools")
+    names = [
+        m["name"].removeprefix("models/")
+        for m in models
+        if "generateContent" in m.get("supportedGenerationMethods", [])
+    ]
+    flash = sorted((n for n in names if "flash" in n and not any(w in n for w in skip)), reverse=True)
+    stable = [n for n in flash if "preview" not in n]
+    for group in (stable, flash, sorted(names, reverse=True)):
+        if group:
+            return group[0]
+    raise RuntimeError("No Gemini model supporting generateContent is available for this API key.")
+
+
 class OpenAIProvider:
     """OpenAI Chat Completions API (also compatible with OpenRouter, Ollama, vLLM)."""
 
@@ -185,9 +211,19 @@ class GeminiProvider:
 
     def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
         self.api_key = api_key or os.getenv("GEMINI_API_KEY", "")
-        self.model = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        # Empty = auto-select a currently available model on first use (model names are retired often).
+        self.model = model or os.getenv("GEMINI_MODEL", "")
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiProvider.")
+
+    def _ensure_model(self) -> None:
+        if self.model:
+            return
+        data = _get_json(
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+            {"x-goog-api-key": self.api_key},
+        )
+        self.model = pick_gemini_model(data.get("models", []))
 
     def chat(
         self,
@@ -195,6 +231,7 @@ class GeminiProvider:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> LLMResponse:
+        self._ensure_model()
         declarations = [
             {
                 "name": t["function"]["name"],
@@ -247,7 +284,7 @@ class GeminiProvider:
             {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": contents,
-                "tools": [{"functionDeclarations": declarations}],
+                **({"tools": [{"functionDeclarations": declarations}]} if declarations else {}),
             },
         )
         candidate = data["candidates"][0]["content"]

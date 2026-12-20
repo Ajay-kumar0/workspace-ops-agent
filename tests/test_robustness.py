@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from workspace_ops.agent import WorkspaceOpsAgent
 from workspace_ops.config import AgentConfig, SecurityPolicyConfig
 from workspace_ops.llm.base import LLMResponse
-from workspace_ops.llm.providers import _parse_tool_args
+from workspace_ops.llm.providers import _parse_tool_args, pick_gemini_model
 from tests.mock_llm import MockLLMProvider
 from workspace_ops.models import (
     ApprovalOutcome,
@@ -105,6 +105,20 @@ class RobustnessTests(unittest.TestCase):
         self.assertEqual(_parse_tool_args("{not json"), {})
         self.assertEqual(_parse_tool_args("[1,2]"), {})
         self.assertEqual(_parse_tool_args('{"a": 1}'), {"a": 1})
+
+    def test_gemini_model_autoselect_prefers_newest_stable_flash(self) -> None:
+        gc = ["generateContent"]
+        models = [
+            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": gc},
+            {"name": "models/gemini-3-flash", "supportedGenerationMethods": gc},
+            {"name": "models/gemini-3-flash-preview", "supportedGenerationMethods": gc},
+            {"name": "models/gemini-3-flash-lite", "supportedGenerationMethods": gc},
+            {"name": "models/gemini-3-pro", "supportedGenerationMethods": gc},
+            {"name": "models/text-embedding-9", "supportedGenerationMethods": ["embedContent"]},
+        ]
+        self.assertEqual(pick_gemini_model(models), "gemini-3-flash")
+        with self.assertRaises(RuntimeError):
+            pick_gemini_model([])
 
 
 if __name__ == "__main__":

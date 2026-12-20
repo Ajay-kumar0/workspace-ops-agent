@@ -115,12 +115,11 @@ def cmd_check(args: argparse.Namespace) -> int:
     var = PROVIDER_KEY_VARS.get(config.provider)
     key = os.getenv(var or "", "")
     line(bool(key), f"{config.provider} key", f"{var} is set ({key[:4]}..., {len(key)} chars)" if key else f"{var} is NOT set")
-    if key and config.provider == "gemini" and not (key.startswith("AIza") and len(key) == 39):
-        line(False, "Key format", "Gemini keys start with 'AIza' and are 39 characters - re-copy it from AI Studio")
     if args.live and key:
         try:
-            create_provider(config.provider, config.model).chat("Reply with OK.", [{"role": "user", "content": "ping"}], [])
-            line(True, "Live API test", "the provider accepted your key")
+            prov = create_provider(config.provider, config.model)
+            prov.chat("Reply with OK.", [{"role": "user", "content": "ping"}], [])
+            line(True, "Live API test", f"key accepted, model = {getattr(prov, 'model', '?')}")
         except Exception as exc:  # noqa: BLE001
             line(False, "Live API test", str(exc).replace("\n", " ")[:160])
     ws = config.workspace_root
