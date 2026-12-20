@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from workspace_ops.agent import WorkspaceOpsAgent
 from workspace_ops.config import AgentConfig, SecurityPolicyConfig
 from workspace_ops.llm.base import LLMResponse
-from workspace_ops.llm.providers import _parse_tool_args, pick_gemini_model
+from workspace_ops.llm import providers as prov_mod
+from workspace_ops.llm.providers import GeminiProvider, _parse_tool_args, _retry_delay, pick_gemini_model
 from tests.mock_llm import MockLLMProvider
 from workspace_ops.models import (
     ApprovalOutcome,
@@ -119,6 +120,31 @@ class RobustnessTests(unittest.TestCase):
         self.assertEqual(pick_gemini_model(models), "gemini-3-flash")
         with self.assertRaises(RuntimeError):
             pick_gemini_model([])
+
+    def test_gemini_falls_back_to_next_model_on_429(self) -> None:
+        gc = ["generateContent"]
+        listing = {"models": [
+            {"name": "models/gemini-3-flash", "supportedGenerationMethods": gc},
+            {"name": "models/gemini-3-flash-lite", "supportedGenerationMethods": gc},
+        ]}
+        ok = {"candidates": [{"content": {"parts": [{"text": "hello"}]}}]}
+        used = []
+
+        def fake_post(url, headers, payload):
+            used.append(url.split("models/")[1].split(":")[0])
+            if len(used) == 1:
+                raise RuntimeError("LLM API HTTP 429: quota")
+            return ok
+
+        with mock.patch.object(prov_mod, "_get_json", return_value=listing), \
+             mock.patch.object(prov_mod, "_post_json", side_effect=fake_post):
+            reply = GeminiProvider(api_key="k").chat("sys", [{"role": "user", "content": "hi"}], [])
+        self.assertEqual(reply.content, "hello")
+        self.assertEqual(used, ["gemini-3-flash", "gemini-3-flash-lite"])
+
+    def test_retry_delay_honors_server_hint(self) -> None:
+        self.assertEqual(_retry_delay(RuntimeError("Please retry in 12.5s."), 0), 13.5)
+        self.assertEqual(_retry_delay(RuntimeError("boom"), 2), 4.0)
 
 
 if __name__ == "__main__":

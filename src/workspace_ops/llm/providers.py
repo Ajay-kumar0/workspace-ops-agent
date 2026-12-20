@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -28,6 +29,14 @@ def _parse_tool_args(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _retry_delay(error: Exception, attempt: int) -> float:
+    """Backoff seconds; honors 'retry in 23.4s' / retryDelay hints on rate-limit errors (capped at 60s)."""
+    match = re.search(r"retry(?: in|Delay\"?:?\s*\")\s*([0-9.]+)\s*s", str(error), re.I)
+    if match:
+        return min(float(match.group(1)) + 1, 60.0)
+    return float(min(2 ** attempt, 8))
+
+
 def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
     """POST JSON with timeout and exponential backoff on rate limits / transient failures."""
     body = json.dumps(payload).encode("utf-8")
@@ -45,7 +54,7 @@ def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any]) -> di
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             last_error = RuntimeError(f"LLM API connection error: {exc}")
         if attempt < _MAX_ATTEMPTS - 1:
-            time.sleep(min(2 ** attempt, 8))
+            time.sleep(_retry_delay(last_error, attempt))
     assert last_error is not None
     raise last_error
 
@@ -60,20 +69,29 @@ def _get_json(url: str, headers: dict[str, str]) -> dict[str, Any]:
         raise RuntimeError(f"LLM API HTTP {exc.code}: {detail}") from exc
 
 
-def pick_gemini_model(models: list[dict[str, Any]]) -> str:
-    """Choose the newest general-purpose Flash model that supports generateContent."""
-    skip = ("lite", "image", "tts", "live", "audio", "embedding", "thinking", "exp", "robotics", "computer", "customtools")
+def gemini_model_candidates(models: list[dict[str, Any]]) -> list[str]:
+    """Usable models, best first: stable Flash, preview Flash, Flash-Lite, then anything else."""
+    skip = ("image", "tts", "live", "audio", "embedding", "thinking", "exp", "robotics", "computer", "customtools")
     names = [
         m["name"].removeprefix("models/")
         for m in models
         if "generateContent" in m.get("supportedGenerationMethods", [])
     ]
-    flash = sorted((n for n in names if "flash" in n and not any(w in n for w in skip)), reverse=True)
-    stable = [n for n in flash if "preview" not in n]
-    for group in (stable, flash, sorted(names, reverse=True)):
-        if group:
-            return group[0]
-    raise RuntimeError("No Gemini model supporting generateContent is available for this API key.")
+    flash = sorted(
+        (n for n in names if "flash" in n and "lite" not in n and not any(w in n for w in skip)), reverse=True
+    )
+    lite = sorted((n for n in names if "flash" in n and "lite" in n and not any(w in n for w in skip)), reverse=True)
+    ordered: list[str] = []
+    for n in [x for x in flash if "preview" not in x] + flash + lite + sorted(names, reverse=True):
+        if n not in ordered:
+            ordered.append(n)
+    if not ordered:
+        raise RuntimeError("No Gemini model supporting generateContent is available for this API key.")
+    return ordered
+
+
+def pick_gemini_model(models: list[dict[str, Any]]) -> str:
+    return gemini_model_candidates(models)[0]
 
 
 class OpenAIProvider:
@@ -213,6 +231,8 @@ class GeminiProvider:
         self.api_key = api_key or os.getenv("GEMINI_API_KEY", "")
         # Empty = auto-select a currently available model on first use (model names are retired often).
         self.model = model or os.getenv("GEMINI_MODEL", "")
+        self._auto = not self.model
+        self._candidates: list[str] = []
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiProvider.")
 
@@ -223,7 +243,8 @@ class GeminiProvider:
             "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
             {"x-goog-api-key": self.api_key},
         )
-        self.model = pick_gemini_model(data.get("models", []))
+        self._candidates = gemini_model_candidates(data.get("models", []))
+        self.model = self._candidates[0]
 
     def chat(
         self,
@@ -274,19 +295,7 @@ class GeminiProvider:
                     }
                 )
 
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}"
-            f":generateContent"
-        )
-        data = _post_json(
-            url,
-            {"Content-Type": "application/json", "x-goog-api-key": self.api_key},
-            {
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": contents,
-                **({"tools": [{"functionDeclarations": declarations}]} if declarations else {}),
-            },
-        )
+        data = self._generate(contents, declarations, system_prompt)
         candidate = data["candidates"][0]["content"]
         text_parts: list[str] = []
         calls: list[ToolCall] = []
@@ -296,13 +305,31 @@ class GeminiProvider:
             elif "functionCall" in part:
                 fc = part["functionCall"]
                 calls.append(
-                    ToolCall(
-                        id=f"gemini_call_{idx}",
-                        name=fc["name"],
-                        arguments=fc.get("args") or {},
-                    )
+                    ToolCall(id=f"gemini_call_{idx}", name=fc["name"], arguments=fc.get("args") or {})
                 )
         return LLMResponse(content="\n".join(text_parts), tool_calls=calls)
+
+    def _generate(self, contents: list, declarations: list, system_prompt: str) -> dict[str, Any]:
+        """Call generateContent. With an auto-selected model, fall back to the next one on quota/availability errors."""
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            **({"tools": [{"functionDeclarations": declarations}]} if declarations else {}),
+        }
+        headers = {"Content-Type": "application/json", "x-goog-api-key": self.api_key}
+        tried = 0
+        while True:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+            try:
+                return _post_json(url, headers, payload)
+            except RuntimeError as exc:
+                tried += 1
+                retryable = any(code in str(exc) for code in ("HTTP 429", "HTTP 404", "HTTP 503"))
+                remaining = [m for m in self._candidates if m != self.model]
+                if not (self._auto and retryable and tried < 4 and remaining):
+                    raise RuntimeError(f"{exc} [model={self.model}]") from exc
+                self._candidates = remaining
+                self.model = remaining[0]
 
 
 def create_provider(provider_name: str, model: str = "") -> LLMProvider:

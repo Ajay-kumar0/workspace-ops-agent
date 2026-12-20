@@ -121,7 +121,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             prov.chat("Reply with OK.", [{"role": "user", "content": "ping"}], [])
             line(True, "Live API test", f"key accepted, model = {getattr(prov, 'model', '?')}")
         except Exception as exc:  # noqa: BLE001
-            line(False, "Live API test", str(exc).replace("\n", " ")[:160])
+            line(False, "Live API test", str(exc).replace("\n", " ")[:400])
     ws = config.workspace_root
     line(ws.is_dir(), "Workspace", str(ws))
     if ws.is_dir():
