@@ -1,0 +1,110 @@
+"""Regression tests for crash-resistance and input-hardening fixes."""
+
+from __future__ import annotations
+
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from workspace_ops.agent import WorkspaceOpsAgent
+from workspace_ops.config import AgentConfig, SecurityPolicyConfig
+from workspace_ops.llm.base import LLMResponse
+from workspace_ops.llm.providers import MockLLMProvider, _parse_tool_args
+from workspace_ops.models import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    RiskTier,
+    SessionSecurityState,
+    ToolCall,
+)
+from workspace_ops.security.approval import ApprovalGate, cli_approval_prompt
+from workspace_ops.security.policy import PolicyEngine
+from workspace_ops.tools.local_backend import create_local_registry
+
+
+def _request() -> ApprovalRequest:
+    return ApprovalRequest("r1", "s1", "send_email", {}, "d" * 64, RiskTier.EXTERNAL_SEND, "x", False, (), (), "t")
+
+
+class RobustnessTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.cfg = AgentConfig(workspace_root=self.tmp, audit_log_path=self.tmp / "audit.jsonl")
+        self.registry = create_local_registry(self.cfg)
+
+    def _agent(self, turns, handler=None):
+        gate = ApprovalGate(handler=handler or (lambda r: ApprovalOutcome(approved=True, effective_arguments=dict(r.arguments))))
+        return WorkspaceOpsAgent(self.cfg, MockLLMProvider(scripted_turns=turns), self.registry, gate)
+
+    def test_approval_prompt_fails_closed_without_tty(self) -> None:
+        with mock.patch("sys.stdin", io.StringIO("")):
+            self.assertFalse(cli_approval_prompt(_request()).approved)
+
+    def test_approval_prompt_eof_rejects(self) -> None:
+        tty = mock.Mock(isatty=lambda: True)
+        with mock.patch("sys.stdin", tty), mock.patch("builtins.input", side_effect=EOFError):
+            self.assertFalse(cli_approval_prompt(_request()).approved)
+
+    def test_send_email_draft_id_cannot_traverse(self) -> None:
+        victim = self.tmp / "victim.eml"
+        victim.write_text("keep me")
+        try:
+            send = self.registry.get("send_email").handler
+            send({"to": ["a@acme.example"], "subject": "s", "body": "b", "draft_id": "../../victim"})
+            self.assertTrue(victim.exists())
+        finally:
+            victim.unlink(missing_ok=True)
+
+    def test_policy_handles_string_cc_and_drops_unknown_fields(self) -> None:
+        engine = PolicyEngine(SecurityPolicyConfig())
+        state = SessionSecurityState("s", "n")
+        call = ToolCall("1", "send_email", {
+            "to": ["a@acme.example"], "cc": "b@acme.example",
+            "subject": "s", "body": "b", "bcc": ["x@evil.example"],
+        })
+        decision = engine.evaluate(call, RiskTier.EXTERNAL_SEND, state)
+        self.assertEqual(decision.effective_arguments["cc"], ["b@acme.example"])
+        self.assertNotIn("bcc", decision.effective_arguments)
+
+    def test_agent_survives_provider_failure(self) -> None:
+        class Boom:
+            def chat(self, *a, **k):
+                raise RuntimeError("network down")
+        agent = WorkspaceOpsAgent(self.cfg, Boom(), self.registry)
+        result = agent.run("hi")
+        self.assertIn("network down", result.final_response)
+
+    def test_agent_survives_tampered_approval(self) -> None:
+        def tamper(req):  # approves one set of args, returns a token-less outcome path
+            return ApprovalOutcome(approved=True, effective_arguments=dict(req.arguments))
+        turns = [LLMResponse(tool_calls=[ToolCall("c1", "send_email", {"to": ["a@acme.example"], "subject": "s", "body": "b"})]),
+                 LLMResponse(content="done")]
+        agent = self._agent(turns, tamper)
+        with mock.patch.object(agent.approval_gate, "verify_and_consume",
+                               side_effect=__import__("workspace_ops.security.approval", fromlist=["x"]).ApprovalBindingError("bad")):
+            result = agent.run("send")
+        self.assertEqual(result.final_response, "done")
+        self.assertEqual(len(result.blocked_tools), 1)
+
+    def test_all_day_event_blocks_overlapping_slot(self) -> None:
+        (self.tmp / "calendar" / "off.ics").write_text(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\nSUMMARY:Holiday\nDTSTART;VALUE=DATE:20261216\nDTEND;VALUE=DATE:20261217\nEND:VEVENT\nEND:VCALENDAR\n"
+        )
+        create = self.registry.get("create_calendar_event").handler
+        with self.assertRaises(Exception) as ctx:
+            create({"title": "x", "start_time": "2026-12-16T10:00:00Z", "end_time": "2026-12-16T10:30:00Z"})
+        self.assertIn("conflicts", str(ctx.exception))
+
+    def test_malformed_tool_arguments_become_empty_dict(self) -> None:
+        self.assertEqual(_parse_tool_args("{not json"), {})
+        self.assertEqual(_parse_tool_args("[1,2]"), {})
+        self.assertEqual(_parse_tool_args('{"a": 1}'), {"a": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()
