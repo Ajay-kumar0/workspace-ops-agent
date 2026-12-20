@@ -16,6 +16,15 @@ from workspace_ops.llm.base import LLMProvider, LLMResponse
 from workspace_ops.models import ToolCall
 
 
+# Some API gateways (e.g. Cloudflare in front of Groq) reject Python's default "Python-urllib" agent with
+# HTTP 403 "error code: 1010", so always identify ourselves.
+_USER_AGENT = "workspace-ops-agent/0.1 (+https://github.com)"
+
+
+def _with_ua(headers: dict[str, str]) -> dict[str, str]:
+    return {"User-Agent": _USER_AGENT, "Accept": "application/json", **headers}
+
+
 _RETRYABLE_HTTP = {408, 409, 429, 500, 502, 503, 504, 529}
 _MAX_ATTEMPTS = 4
 
@@ -71,7 +80,7 @@ def _post_json(
     body = json.dumps(payload).encode("utf-8")
     last_error: Exception | None = None
     for attempt in range(_MAX_ATTEMPTS):
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        req = urllib.request.Request(url, data=body, headers=_with_ua(headers), method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
@@ -101,7 +110,7 @@ def _post_json(
 
 
 def _get_json(url: str, headers: dict[str, str]) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers=headers, method="GET")
+    req = urllib.request.Request(url, headers=_with_ua(headers), method="GET")
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -138,6 +147,26 @@ def pick_gemini_model(models: list[dict[str, Any]]) -> str:
     return gemini_model_candidates(models)[0]
 
 
+def openai_compatible_model_candidates(models: list[dict[str, Any]]) -> list[str]:
+    """Rank chat models from an OpenAI-style /models listing (used for Groq): big general models first."""
+    skip = ("whisper", "tts", "guard", "safeguard", "embed", "orpheus", "playai", "moderation", "transcribe", "image", "vision-preview")
+    ids = [
+        m["id"]
+        for m in models
+        if m.get("active", True) and not any(w in m["id"].lower() for w in skip)
+    ]
+    tiers = ("gpt-oss-120b", "llama-3.3", "llama-4", "kimi", "qwen", "gpt-oss-20b", "70b", "versatile", "llama")
+
+    def score(name: str) -> tuple[int, str]:
+        low = name.lower()
+        for rank, key in enumerate(tiers):
+            if key in low:
+                return (rank, low)
+        return (len(tiers), low)
+
+    return sorted(ids, key=score)
+
+
 class OpenAIProvider:
     """OpenAI Chat Completions API (also compatible with OpenRouter, Ollama, vLLM)."""
 
@@ -148,9 +177,13 @@ class OpenAIProvider:
         base_url: str | None = None,
         key_name: str = "OPENAI_API_KEY",
         timeout: float = 40,
+        auto_model: bool = False,
     ) -> None:
         self.key_name = key_name
         self.timeout = timeout
+        # auto_model: ask the server which models exist (names are retired often) instead of trusting a fixed one.
+        self._auto = auto_model
+        self._candidates: list[str] = []
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
         self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         self.base_url = (base_url or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
@@ -164,22 +197,7 @@ class OpenAIProvider:
         tools: list[dict[str, Any]],
     ) -> LLMResponse:
         formatted = [{"role": "system", "content": system_prompt}, *messages]
-        payload = {
-            "model": self.model,
-            "messages": formatted,
-            "tools": tools,
-            "tool_choice": "auto",
-            "temperature": 0.1,
-        }
-        data = _post_json(
-            f"{self.base_url}/chat/completions",
-            {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-            payload,
-            timeout=self.timeout,
-        )
+        data = self._request(formatted, tools)
         message = data["choices"][0]["message"]
         calls: list[ToolCall] = []
         for raw in message.get("tool_calls") or []:
@@ -188,6 +206,42 @@ class OpenAIProvider:
                 ToolCall(id=raw["id"], name=fn["name"], arguments=_parse_tool_args(fn.get("arguments")))
             )
         return LLMResponse(content=message.get("content") or "", tool_calls=calls)
+
+
+    def _ensure_model(self) -> None:
+        if not self._auto or self._candidates:
+            return
+        data = _get_json(f"{self.base_url}/models", {"Authorization": f"Bearer {self.api_key}"})
+        self._candidates = openai_compatible_model_candidates(data.get("data", []))[:6]
+        if not self._candidates:
+            raise RuntimeError("The provider lists no usable chat models for this API key.")
+        self.model = self._candidates[0]
+
+    def _request(self, formatted: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        self._ensure_model()
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        tried = 0
+        while True:
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "messages": formatted,
+                "temperature": 0.1,
+                **({"tools": tools, "tool_choice": "auto"} if tools else {}),
+            }
+            try:
+                return _post_json(f"{self.base_url}/chat/completions", headers, payload, timeout=self.timeout)
+            except RuntimeError as exc:
+                tried += 1
+                text = str(exc).lower()
+                retryable = any(c in text for c in ("http 404", "http 429", "http 503", "http 500", "timed out", "connection error")) or (
+                    "http 400" in text and ("tool" in text or "function" in text)
+                )
+                if not (self._auto and retryable and tried < 6 and len(self._candidates) > 1):
+                    raise RuntimeError(f"{exc} [model={self.model}]") from exc
+                failed = self._candidates.pop(0)
+                self._candidates.append(failed)
+                self.model = self._candidates[0]
+                print(f"  ... {str(exc)[:70].strip()} - trying model {self.model}", file=sys.stderr, flush=True)
 
 
 class AnthropicProvider:
@@ -402,11 +456,13 @@ def create_provider(provider_name: str, model: str = "") -> LLMProvider:
     if name == "openai":
         return OpenAIProvider(model=model or None)
     if name == "groq":  # free-tier friendly, OpenAI-compatible
+        pinned = model or os.getenv("GROQ_MODEL", "")
         return OpenAIProvider(
             api_key=os.getenv("GROQ_API_KEY", ""),
-            model=model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            model=pinned,
             base_url=os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
             key_name="GROQ_API_KEY",
+            auto_model=not pinned,
         )
     if name == "ollama":  # fully local, no key, no quota
         return OpenAIProvider(

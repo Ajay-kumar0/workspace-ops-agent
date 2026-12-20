@@ -125,7 +125,8 @@ def cmd_check(args: argparse.Namespace) -> int:
             prov = create_provider(config.provider, config.model)
             if hasattr(prov, "_ensure_model"):
                 prov._ensure_model()
-                print(f"     models available to you (tried in order): {', '.join(prov._candidates[:4])}", flush=True)
+                if prov._candidates:
+                    print(f"     models available to you (tried in order): {', '.join(prov._candidates[:4])}", flush=True)
             prov.chat("Reply with OK.", [{"role": "user", "content": "ping"}], [])
             line(True, "Live API test", f"key accepted, model = {getattr(prov, 'model', '?')}")
         except Exception as exc:  # noqa: BLE001
