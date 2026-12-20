@@ -109,4 +109,5 @@ Optional extras: `pip install -e ".[xlsx]"` for Excel files, `".[google]"` for G
 
 ## License
 
-MIT
+AJAY KUMAR
+
