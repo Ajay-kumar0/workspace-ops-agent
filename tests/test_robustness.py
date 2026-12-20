@@ -144,6 +144,24 @@ class RobustnessTests(unittest.TestCase):
         self.assertEqual(reply.content, "hello")
         self.assertEqual(used, ["gemini-3-flash", "gemini-3-flash-lite"])
 
+    def test_gemini_rotates_through_models_when_all_overloaded_then_recovers(self) -> None:
+        gc = ["generateContent"]
+        listing = {"models": [{"name": f"models/gemini-{n}-flash", "supportedGenerationMethods": gc} for n in (5, 4, 3)]}
+        calls = []
+
+        def fake_post(url, headers, payload):
+            calls.append(url.split("models/")[1].split(":")[0])
+            if len(calls) < 4:
+                raise RuntimeError("LLM API HTTP 503: high demand")
+            return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+
+        with mock.patch.object(prov_mod, "_get_json", return_value=listing), \
+             mock.patch.object(prov_mod, "_post_json", side_effect=fake_post), \
+             mock.patch.object(prov_mod.time, "sleep"):
+            reply = GeminiProvider(api_key="k").chat("s", [{"role": "user", "content": "x"}], [])
+        self.assertEqual(reply.content, "ok")
+        self.assertEqual(calls[:4], ["gemini-5-flash", "gemini-4-flash", "gemini-3-flash", "gemini-5-flash"])
+
     def test_retry_delay_honors_server_hint(self) -> None:
         self.assertEqual(_retry_delay(RuntimeError("Please retry in 12.5s."), 0), 13.5)
         self.assertEqual(_retry_delay(RuntimeError("boom"), 2), 4.0)

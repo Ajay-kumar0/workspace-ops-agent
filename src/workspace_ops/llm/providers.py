@@ -65,6 +65,8 @@ def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any]) -> di
             # can switch model/provider or tell the user, instead of hanging.
             if exc.code == 429 and (attempt >= 1 or (hint is not None and hint > 20) or "limit: 0" in detail):
                 raise last_error from exc
+            if exc.code in (500, 503, 529) and attempt >= 1:
+                raise last_error from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             last_error = RuntimeError(f"LLM API connection error: {exc}")
             if attempt >= 1:  # a model that timed out twice will not recover in seconds: let the caller switch
@@ -264,7 +266,7 @@ class GeminiProvider:
             "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
             {"x-goog-api-key": self.api_key},
         )
-        self._candidates = gemini_model_candidates(data.get("models", []))
+        self._candidates = gemini_model_candidates(data.get("models", []))[:8]
         self.model = self._candidates[0]
 
     def chat(
@@ -346,11 +348,15 @@ class GeminiProvider:
             except RuntimeError as exc:
                 tried += 1
                 retryable = any(c in str(exc) for c in ("HTTP 429", "HTTP 404", "HTTP 503", "HTTP 500", "timed out"))
-                remaining = [m for m in self._candidates if m != self.model]
-                if not (self._auto and retryable and tried < 4 and remaining):
+                if not (self._auto and retryable and tried < 8 and len(self._candidates) > 1):
                     raise RuntimeError(f"{exc} [model={self.model}]") from exc
-                self._candidates = remaining
-                self.model = remaining[0]
+                # Rotate: failed model goes to the back (overload is usually temporary), next one is tried now.
+                failed = self._candidates.pop(0)
+                self._candidates.append(failed)
+                self.model = self._candidates[0]
+                if tried % len(self._candidates) == 0:
+                    print("  ... every model is busy; pausing 10s before another round", file=sys.stderr, flush=True)
+                    time.sleep(10)
                 print(f"  ... {exc.__str__()[:60].strip()} - trying model {self.model}", file=sys.stderr, flush=True)
 
 
