@@ -162,6 +162,35 @@ class RobustnessTests(unittest.TestCase):
         self.assertEqual(reply.content, "ok")
         self.assertEqual(calls[:4], ["gemini-5-flash", "gemini-4-flash", "gemini-3-flash", "gemini-5-flash"])
 
+    def test_gemini_echoes_thought_signature_back_on_next_turn(self) -> None:
+        gc = ["generateContent"]
+        listing = {"models": [{"name": "models/gemini-3-flash", "supportedGenerationMethods": gc}]}
+        first = {"candidates": [{"content": {"parts": [
+            {"functionCall": {"name": "read_sheet", "args": {"path": "clients.csv"}}, "thoughtSignature": "SIG123"}
+        ]}}]}
+        second = {"candidates": [{"content": {"parts": [{"text": "done"}]}}]}
+        payloads = []
+
+        def fake_post(url, headers, payload):
+            payloads.append(payload)
+            return first if len(payloads) == 1 else second
+
+        with mock.patch.object(prov_mod, "_get_json", return_value=listing), \
+             mock.patch.object(prov_mod, "_post_json", side_effect=fake_post):
+            prov = GeminiProvider(api_key="k")
+            r1 = prov.chat("s", [{"role": "user", "content": "go"}], [])
+            call = r1.tool_calls[0]
+            history = [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": "{\"path\": \"clients.csv\"}"}}]},
+                {"role": "tool", "tool_call_id": call.id, "name": call.name, "content": "{}"},
+            ]
+            prov.chat("s", history, [])
+        sent = payloads[1]["contents"][1]["parts"][0]
+        self.assertEqual(sent["thoughtSignature"], "SIG123")
+        self.assertEqual(sent["functionCall"]["name"], "read_sheet")
+
     def test_retry_delay_honors_server_hint(self) -> None:
         self.assertEqual(_retry_delay(RuntimeError("Please retry in 12.5s."), 0), 13.5)
         self.assertEqual(_retry_delay(RuntimeError("boom"), 2), 4.0)

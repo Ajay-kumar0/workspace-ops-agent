@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 import sys
 import time
 import urllib.error
@@ -256,6 +257,9 @@ class GeminiProvider:
         self.model = model or os.getenv("GEMINI_MODEL", "")
         self._auto = not self.model
         self._candidates: list[str] = []
+        # Gemini 3+ returns an opaque 'thoughtSignature' with each function call and requires it to be
+        # sent back unchanged on the next turn. Keyed by our (unique) tool-call id.
+        self._signatures: dict[str, str] = {}
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiProvider.")
 
@@ -294,14 +298,15 @@ class GeminiProvider:
                 if m.get("content"):
                     parts.append({"text": m["content"]})
                 for tc in m.get("tool_calls") or []:
-                    parts.append(
-                        {
-                            "functionCall": {
-                                "name": tc["function"]["name"],
-                                "args": _parse_tool_args(tc["function"]["arguments"]),
-                            }
+                    part: dict[str, Any] = {
+                        "functionCall": {
+                            "name": tc["function"]["name"],
+                            "args": _parse_tool_args(tc["function"]["arguments"]),
                         }
-                    )
+                    }
+                    # Documented placeholder when no real signature exists (e.g. the call came from another model).
+                    part["thoughtSignature"] = self._signatures.get(tc["id"], "skip_thought_signature_validator")
+                    parts.append(part)
                 contents.append({"role": "model", "parts": parts})
             elif role == "tool":
                 contents.append(
@@ -327,9 +332,10 @@ class GeminiProvider:
                 text_parts.append(part["text"])
             elif "functionCall" in part:
                 fc = part["functionCall"]
-                calls.append(
-                    ToolCall(id=f"gemini_call_{idx}", name=fc["name"], arguments=fc.get("args") or {})
-                )
+                call_id = f"gemini_call_{uuid.uuid4().hex[:10]}"
+                if part.get("thoughtSignature"):
+                    self._signatures[call_id] = part["thoughtSignature"]
+                calls.append(ToolCall(id=call_id, name=fc["name"], arguments=fc.get("args") or {}))
         return LLMResponse(content="\n".join(text_parts), tool_calls=calls)
 
     def _generate(self, contents: list, declarations: list, system_prompt: str) -> dict[str, Any]:
@@ -354,6 +360,11 @@ class GeminiProvider:
                 failed = self._candidates.pop(0)
                 self._candidates.append(failed)
                 self.model = self._candidates[0]
+                # Signatures are model-specific: after switching models use the documented placeholder.
+                for turn in payload["contents"]:
+                    for part in turn.get("parts", []):
+                        if "thoughtSignature" in part:
+                            part["thoughtSignature"] = "skip_thought_signature_validator"
                 if tried % len(self._candidates) == 0:
                     print("  ... every model is busy; pausing 10s before another round", file=sys.stderr, flush=True)
                     time.sleep(10)
