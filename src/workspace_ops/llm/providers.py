@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -29,11 +30,19 @@ def _parse_tool_args(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _retry_delay(error: Exception, attempt: int) -> float:
-    """Backoff seconds; honors 'retry in 23.4s' / retryDelay hints on rate-limit errors (capped at 60s)."""
+_MAX_WAIT_SECONDS = 15.0  # never sit silently longer than this for a single retry
+
+
+def _server_retry_hint(error: Exception) -> float | None:
     match = re.search(r"retry(?: in|Delay\"?:?\s*\")\s*([0-9.]+)\s*s", str(error), re.I)
-    if match:
-        return min(float(match.group(1)) + 1, 60.0)
+    return float(match.group(1)) if match else None
+
+
+def _retry_delay(error: Exception, attempt: int) -> float:
+    """Backoff seconds; honors server 'retry in Ns' hints, capped so the CLI never appears frozen."""
+    hint = _server_retry_hint(error)
+    if hint is not None:
+        return min(hint + 1, _MAX_WAIT_SECONDS)
     return float(min(2 ** attempt, 8))
 
 
@@ -51,10 +60,17 @@ def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any]) -> di
             last_error = RuntimeError(f"LLM API HTTP {exc.code}: {detail}")
             if exc.code not in _RETRYABLE_HTTP:
                 raise last_error from exc
+            hint = _server_retry_hint(last_error)
+            # Long server-requested waits (or a zero quota) will not clear in seconds: fail fast so the caller
+            # can switch model/provider or tell the user, instead of hanging.
+            if exc.code == 429 and (attempt >= 1 or (hint is not None and hint > 20) or "limit: 0" in detail):
+                raise last_error from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             last_error = RuntimeError(f"LLM API connection error: {exc}")
         if attempt < _MAX_ATTEMPTS - 1:
-            time.sleep(_retry_delay(last_error, attempt))
+            wait = _retry_delay(last_error, attempt)
+            print(f"  ... LLM busy/rate-limited, retrying in {wait:.0f}s", file=sys.stderr, flush=True)
+            time.sleep(wait)
     assert last_error is not None
     raise last_error
 
@@ -330,6 +346,7 @@ class GeminiProvider:
                     raise RuntimeError(f"{exc} [model={self.model}]") from exc
                 self._candidates = remaining
                 self.model = remaining[0]
+                print(f"  ... {exc.__str__()[:60].strip()} - trying model {self.model}", file=sys.stderr, flush=True)
 
 
 def create_provider(provider_name: str, model: str = "") -> LLMProvider:

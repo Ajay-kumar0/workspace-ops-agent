@@ -117,6 +117,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     line(bool(key), f"{config.provider} key", f"{var} is set ({key[:4]}..., {len(key)} chars)" if key else f"{var} is NOT set")
     if args.live and key:
         try:
+            print("     testing your key with one small API call (up to ~30s)...", flush=True)
             prov = create_provider(config.provider, config.model)
             prov.chat("Reply with OK.", [{"role": "user", "content": "ping"}], [])
             line(True, "Live API test", f"key accepted, model = {getattr(prov, 'model', '?')}")

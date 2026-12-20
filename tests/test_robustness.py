@@ -145,6 +145,7 @@ class RobustnessTests(unittest.TestCase):
     def test_retry_delay_honors_server_hint(self) -> None:
         self.assertEqual(_retry_delay(RuntimeError("Please retry in 12.5s."), 0), 13.5)
         self.assertEqual(_retry_delay(RuntimeError("boom"), 2), 4.0)
+        self.assertEqual(_retry_delay(RuntimeError("retry in 300s"), 0), 15.0)  # capped, never hangs
 
 
 if __name__ == "__main__":
