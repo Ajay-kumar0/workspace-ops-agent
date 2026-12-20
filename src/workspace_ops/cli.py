@@ -114,7 +114,11 @@ def cmd_check(args: argparse.Namespace) -> int:
     line(Path(".env").is_file(), ".env file", "found" if Path(".env").is_file() else "missing - copy .env.example to .env")
     var = PROVIDER_KEY_VARS.get(config.provider)
     key = os.getenv(var or "", "")
-    line(bool(key), f"{config.provider} key", f"{var} is set ({key[:4]}..., {len(key)} chars)" if key else f"{var} is NOT set")
+    if var == "":
+        key = "local"
+        line(True, f"{config.provider}", "local model - no API key needed")
+    else:
+        line(bool(key), f"{config.provider} key", f"{var} is set ({key[:4]}..., {len(key)} chars)" if key else f"{var} is NOT set")
     if args.live and key:
         try:
             print("     testing your key with one small API call (up to ~30s)...", flush=True)

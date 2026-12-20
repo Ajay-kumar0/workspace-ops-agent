@@ -15,7 +15,7 @@ from workspace_ops.agent import WorkspaceOpsAgent
 from workspace_ops.config import AgentConfig, SecurityPolicyConfig
 from workspace_ops.llm.base import LLMResponse
 from workspace_ops.llm import providers as prov_mod
-from workspace_ops.llm.providers import GeminiProvider, _parse_tool_args, _retry_delay, pick_gemini_model
+from workspace_ops.llm.providers import GeminiProvider, _api_error_text, _parse_tool_args, _retry_delay, create_provider, pick_gemini_model
 from tests.mock_llm import MockLLMProvider
 from workspace_ops.models import (
     ApprovalOutcome,
@@ -190,6 +190,33 @@ class RobustnessTests(unittest.TestCase):
         sent = payloads[1]["contents"][1]["parts"][0]
         self.assertEqual(sent["thoughtSignature"], "SIG123")
         self.assertEqual(sent["functionCall"]["name"], "read_sheet")
+
+    def test_api_error_text_shows_real_message_and_quota_id(self) -> None:
+        body = ('{"error":{"code":429,"message":"You exceeded your current quota.","status":"RESOURCE_EXHAUSTED",'
+                '"details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}')
+        text = _api_error_text(body)
+        self.assertIn("exceeded your current quota", text)
+        self.assertIn("PerDayPerProjectPerModel-FreeTier", text)
+
+    def test_groq_and_ollama_providers_construct(self) -> None:
+        with mock.patch.dict("os.environ", {"GROQ_API_KEY": "gsk_x"}):
+            g = create_provider("groq")
+        self.assertIn("groq.com", g.base_url)
+        o = create_provider("ollama")
+        self.assertIn("11434", o.base_url)
+        with mock.patch.dict("os.environ", {}, clear=True):
+            with self.assertRaises(ValueError) as ctx:
+                create_provider("groq")
+        self.assertIn("GROQ_API_KEY", str(ctx.exception))
+
+    def test_ssl_eof_is_retried_then_reported_as_connection_error(self) -> None:
+        import ssl
+        with mock.patch.object(prov_mod.urllib.request, "urlopen", side_effect=ssl.SSLEOFError("EOF")), \
+             mock.patch.object(prov_mod.time, "sleep") as slept:
+            with self.assertRaises(RuntimeError) as ctx:
+                prov_mod._post_json("http://x", {}, {})
+        self.assertIn("connection error", str(ctx.exception))
+        self.assertEqual(slept.call_count, 1)
 
     def test_retry_delay_honors_server_hint(self) -> None:
         self.assertEqual(_retry_delay(RuntimeError("Please retry in 12.5s."), 0), 13.5)

@@ -19,10 +19,13 @@ def _parse_csv_list(value: str | None) -> tuple[str, ...]:
     return tuple(item.strip().lower() for item in value.split(",") if item.strip())
 
 
+# provider -> env var holding its API key ("" = no key needed, e.g. local Ollama)
 PROVIDER_KEY_VARS = {
     "gemini": "GEMINI_API_KEY",
+    "groq": "GROQ_API_KEY",
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
+    "ollama": "",
 }
 
 
@@ -32,7 +35,7 @@ def _detect_provider() -> str:
     if explicit:
         return explicit
     for name, var in PROVIDER_KEY_VARS.items():
-        if os.getenv(var):
+        if var and os.getenv(var):
             return name
     return "gemini"
 

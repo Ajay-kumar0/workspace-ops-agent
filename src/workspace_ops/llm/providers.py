@@ -34,7 +34,24 @@ def _parse_tool_args(raw: Any) -> dict[str, Any]:
 _MAX_WAIT_SECONDS = 15.0  # never sit silently longer than this for a single retry
 
 
+def _api_error_text(detail: str) -> str:
+    """Human-readable one-liner from an API error body (message + which quota was hit, if given)."""
+    try:
+        err = json.loads(detail).get("error", {})
+        text = str(err.get("message") or detail)
+    except (ValueError, AttributeError):
+        text = detail
+    text = " ".join(text.split())[:300]
+    quota = re.search(r'"quotaId"\s*:\s*"([^"]+)"', detail)
+    if quota:
+        text += f" [quota: {quota.group(1)}]"
+    return text
+
+
 def _server_retry_hint(error: Exception) -> float | None:
+    hint = getattr(error, "hint", None)
+    if hint is not None:
+        return hint
     match = re.search(r"retry(?: in|Delay\"?:?\s*\")\s*([0-9.]+)\s*s", str(error), re.I)
     return float(match.group(1)) if match else None
 
@@ -47,18 +64,21 @@ def _retry_delay(error: Exception, attempt: int) -> float:
     return float(min(2 ** attempt, 8))
 
 
-def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+def _post_json(
+    url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float = 40
+) -> dict[str, Any]:
     """POST JSON with timeout and exponential backoff on rate limits / transient failures."""
     body = json.dumps(payload).encode("utf-8")
     last_error: Exception | None = None
     for attempt in range(_MAX_ATTEMPTS):
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=40) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
-            last_error = RuntimeError(f"LLM API HTTP {exc.code}: {detail}")
+            detail = exc.read().decode("utf-8", errors="replace")[:2000]
+            last_error = RuntimeError(f"LLM API HTTP {exc.code}: {_api_error_text(detail)}")
+            last_error.hint = _server_retry_hint(RuntimeError(detail))  # type: ignore[attr-defined]
             if exc.code not in _RETRYABLE_HTTP:
                 raise last_error from exc
             hint = _server_retry_hint(last_error)
@@ -68,7 +88,7 @@ def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any]) -> di
                 raise last_error from exc
             if exc.code in (500, 503, 529) and attempt >= 1:
                 raise last_error from exc
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except OSError as exc:  # URLError, timeouts, resets and SSL errors are all OSError subclasses
             last_error = RuntimeError(f"LLM API connection error: {exc}")
             if attempt >= 1:  # a model that timed out twice will not recover in seconds: let the caller switch
                 raise last_error from exc
@@ -86,8 +106,8 @@ def _get_json(url: str, headers: dict[str, str]) -> dict[str, Any]:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"LLM API HTTP {exc.code}: {detail}") from exc
+        detail = exc.read().decode("utf-8", errors="replace")[:2000]
+        raise RuntimeError(f"LLM API HTTP {exc.code}: {_api_error_text(detail)}") from exc
 
 
 def gemini_model_candidates(models: list[dict[str, Any]]) -> list[str]:
@@ -126,12 +146,16 @@ class OpenAIProvider:
         api_key: str | None = None,
         model: str | None = None,
         base_url: str | None = None,
+        key_name: str = "OPENAI_API_KEY",
+        timeout: float = 40,
     ) -> None:
+        self.key_name = key_name
+        self.timeout = timeout
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
         self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         self.base_url = (base_url or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
         if not self.api_key:
-            raise ValueError("OPENAI_API_KEY is required for OpenAIProvider.")
+            raise ValueError(f"{self.key_name} is required (set it in your .env file).")
 
     def chat(
         self,
@@ -154,6 +178,7 @@ class OpenAIProvider:
                 "Content-Type": "application/json",
             },
             payload,
+            timeout=self.timeout,
         )
         message = data["choices"][0]["message"]
         calls: list[ToolCall] = []
@@ -353,7 +378,7 @@ class GeminiProvider:
                 return _post_json(url, headers, payload)
             except RuntimeError as exc:
                 tried += 1
-                retryable = any(c in str(exc) for c in ("HTTP 429", "HTTP 404", "HTTP 503", "HTTP 500", "timed out"))
+                retryable = any(c in str(exc) for c in ("HTTP 429", "HTTP 404", "HTTP 503", "HTTP 500", "timed out", "connection error"))
                 if not (self._auto and retryable and tried < 8 and len(self._candidates) > 1):
                     raise RuntimeError(f"{exc} [model={self.model}]") from exc
                 # Rotate: failed model goes to the back (overload is usually temporary), next one is tried now.
@@ -376,8 +401,23 @@ def create_provider(provider_name: str, model: str = "") -> LLMProvider:
     name = provider_name.strip().lower()
     if name == "openai":
         return OpenAIProvider(model=model or None)
+    if name == "groq":  # free-tier friendly, OpenAI-compatible
+        return OpenAIProvider(
+            api_key=os.getenv("GROQ_API_KEY", ""),
+            model=model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            base_url=os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
+            key_name="GROQ_API_KEY",
+        )
+    if name == "ollama":  # fully local, no key, no quota
+        return OpenAIProvider(
+            api_key="ollama",
+            model=model or os.getenv("OLLAMA_MODEL", "llama3.1"),
+            base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
+            key_name="OLLAMA",
+            timeout=300,
+        )
     if name == "anthropic":
         return AnthropicProvider(model=model or None)
     if name == "gemini":
         return GeminiProvider(model=model or None)
-    raise ValueError(f"Unsupported LLM provider '{provider_name}'. Choose openai, anthropic, or gemini.")
+    raise ValueError(f"Unsupported LLM provider '{provider_name}'. Choose gemini, groq, openai, anthropic, or ollama.")

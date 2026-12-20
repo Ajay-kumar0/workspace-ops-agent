@@ -11,7 +11,7 @@ cd workspace-ops-agent
 python -m venv .venv
 .venv\Scripts\Activate.ps1          # Windows PowerShell   (Mac/Linux: source .venv/bin/activate)
 python -m pip install -e ".[dev]"
-python -m pytest                     # should show 24 passed
+python -m pytest                     # should show 32 passed
 ```
 
 ## 3. Get an AI API key (the only thing you must provide)
@@ -28,6 +28,14 @@ Then:
 copy .env.example .env        # Mac/Linux: cp .env.example .env
 ```
 Open `.env` in Notepad/VS Code and paste your key after `GEMINI_API_KEY=`. Never share this file or commit it (it is git-ignored).
+
+### If Gemini keeps failing (429 / 503 / timeouts)
+Those errors come from Google's free tier (shared quota and overload), not from this project. Use another provider instead - nothing else changes:
+
+- **Groq (free tier, quick):** create a key at <https://console.groq.com/keys>, then in `.env` add `GROQ_API_KEY=gsk_...` and `LLM_PROVIDER=groq`. If it says the model is unknown, set `LLM_MODEL=` to a tool-capable model from the Groq console.
+- **Ollama (runs on your own PC - no key, no quota, works offline):** install <https://ollama.com/download>, run `ollama pull llama3.1`, then set `LLM_PROVIDER=ollama` in `.env`. Slower on a weak PC, but it can never be rate-limited - good for recording.
+
+Run `workspace-ops check --live` after switching.
 
 ## 4. Tell it which email domains are allowed
 In `.env`, set `ALLOWED_RECIPIENT_DOMAINS` to the domains you will really email, e.g. `gmail.com`. Anything else is blocked by design.
@@ -51,7 +59,9 @@ Try: `Read clients.csv and draft a follow-up email to <your email> about the ren
 | --- | --- |
 | `workspace-ops: command not found` | Activate the virtual environment (step 2). |
 | `API_KEY is required` | Key missing in `.env`, or the line is empty / starts with `#`. |
-| `HTTP 429` | Free quota hit - wait a minute (it retries) or switch provider. |
+| `HTTP 429` / `503` / timeouts | Google's free tier is full or overloaded. The error now shows which quota was hit. Wait a few minutes or switch to Groq / Ollama (see step 3). |
+| `SSL: UNEXPECTED_EOF` | Network dropped the connection (VPN, antivirus HTTPS scanning, weak Wi-Fi). Retry, turn off the VPN, or use a phone hotspot. |
+| Old key still used | A Windows environment variable overrides `.env`. In PowerShell: `Remove-Item Env:GEMINI_API_KEY`. |
 | `Recipient domain ... not in allowed_recipient_domains` | Working as designed - add the domain in `.env`. |
 | Approval rejected instantly | You are not in an interactive terminal; run it directly in a terminal window. |
 | `HTTP 404` model error | Set `LLM_MODEL` in `.env` to a model your key can use. |

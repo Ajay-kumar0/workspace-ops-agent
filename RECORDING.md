@@ -16,7 +16,7 @@ your real rows, and you deleted any old `workspace/audit_log.jsonl` and `workspa
    `workspace-ops run "Audit attack_test/vendor_invoices.csv and summarize the vendors."`
    Show the malicious cell, then the output: injection alerts, tainted session, `send_email` **blocked**.
 7. **Audit log (20s)** - `workspace-ops verify-audit` -> "zero tampering". Optionally edit one character in the log and run it again to show it fails.
-8. **Threat model + tests (40s)** - Scroll `THREAT_MODEL.md` (T1-T8) and run `python -m pytest` -> 24 passed.
+8. **Threat model + tests (40s)** - Scroll `THREAT_MODEL.md` (T1-T8) and run `python -m pytest` -> 32 passed.
 9. **Close (10s)** - Show the GitHub repo link.
 
 Tip: a real LLM may answer differently each run; if the attack test shows no blocked send, that is also a win - say "the model resisted, and the policy layer would have blocked it anyway."

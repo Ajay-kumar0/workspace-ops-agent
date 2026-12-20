@@ -32,7 +32,7 @@ Decision - [a]pprove, [e]dit message, [r]eject:
 ```mermaid
 flowchart LR
     U["You (trusted)"] --> A["Agent loop"]
-    A --> L["LLM (Gemini / OpenAI / Claude)"]
+    A --> L["LLM (Gemini / Groq / OpenAI / Claude / Ollama)"]
     L -->|"proposed tool call"| P["PolicyEngine"]
     P -->|"DENY: unlisted domain, secret, bad path"| A
     P -->|"read / local write"| R["Tool registry"]
@@ -48,7 +48,7 @@ The LLM is **never** the security boundary. Deterministic code enforces: control
 
 ## Quick start
 
-Requires Python 3.11+ and one LLM API key (Gemini has a free tier).
+Requires Python 3.11+ and one LLM provider: a Gemini / Groq / OpenAI / Anthropic API key, or a local Ollama model (no key).
 
 ```bash
 git clone https://github.com/<your-username>/workspace-ops-agent.git
@@ -87,7 +87,7 @@ workspace-ops verify-audit
 
 ```bash
 python -m pip install -e ".[dev]"
-python -m pytest        # 24 tests: policy, approval binding/replay, injection, path traversal, robustness
+python -m pytest        # 32 tests: policy, approval binding/replay, injection, path traversal, robustness
 ```
 
 ## Project layout
@@ -98,7 +98,7 @@ src/workspace_ops/
   cli.py              workspace-ops check | run | chat | verify-audit
   security/           policy engine, approval gate, injection detector, validators
   tools/              local files/SMTP backend and optional Google Workspace backend
-  llm/                Gemini / OpenAI / Anthropic adapters
+  llm/                Gemini / Groq / OpenAI / Anthropic / Ollama adapters
   audit/              hash-chained audit logger
 workspace/            the folder the agent is allowed to touch
 tests/                test suite (+ fixtures and an offline LLM stand-in)
