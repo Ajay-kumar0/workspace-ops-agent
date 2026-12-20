@@ -114,7 +114,15 @@ def cmd_check(args: argparse.Namespace) -> int:
     line(Path(".env").is_file(), ".env file", "found" if Path(".env").is_file() else "missing - copy .env.example to .env")
     var = PROVIDER_KEY_VARS.get(config.provider)
     key = os.getenv(var or "", "")
-    line(bool(key), f"{config.provider} key", f"{var} is set ({key[:4]}...)" if key else f"{var} is NOT set")
+    line(bool(key), f"{config.provider} key", f"{var} is set ({key[:4]}..., {len(key)} chars)" if key else f"{var} is NOT set")
+    if key and config.provider == "gemini" and not (key.startswith("AIza") and len(key) == 39):
+        line(False, "Key format", "Gemini keys start with 'AIza' and are 39 characters - re-copy it from AI Studio")
+    if args.live and key:
+        try:
+            create_provider(config.provider, config.model).chat("Reply with OK.", [{"role": "user", "content": "ping"}], [])
+            line(True, "Live API test", "the provider accepted your key")
+        except Exception as exc:  # noqa: BLE001
+            line(False, "Live API test", str(exc).replace("\n", " ")[:160])
     ws = config.workspace_root
     line(ws.is_dir(), "Workspace", str(ws))
     if ws.is_dir():
@@ -156,6 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     chat_p.set_defaults(func=cmd_chat)
 
     check_p = sub.add_parser("check", help="Check that your setup is ready.")
+    check_p.add_argument("--live", action="store_true", help="Also make one tiny real API call to test the key.")
     common(check_p)
     check_p.set_defaults(func=cmd_check)
 
