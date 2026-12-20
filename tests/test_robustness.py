@@ -118,6 +118,8 @@ class RobustnessTests(unittest.TestCase):
             {"name": "models/text-embedding-9", "supportedGenerationMethods": ["embedContent"]},
         ]
         self.assertEqual(pick_gemini_model(models), "gemini-3-flash")
+        models.append({"name": "models/gemini-flash-latest", "supportedGenerationMethods": gc})
+        self.assertEqual(pick_gemini_model(models), "gemini-3-flash")  # moving alias never preferred
         with self.assertRaises(RuntimeError):
             pick_gemini_model([])
 

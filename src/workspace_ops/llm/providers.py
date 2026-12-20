@@ -53,7 +53,7 @@ def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any]) -> di
     for attempt in range(_MAX_ATTEMPTS):
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=40) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
@@ -67,6 +67,8 @@ def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any]) -> di
                 raise last_error from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             last_error = RuntimeError(f"LLM API connection error: {exc}")
+            if attempt >= 1:  # a model that timed out twice will not recover in seconds: let the caller switch
+                raise last_error from exc
         if attempt < _MAX_ATTEMPTS - 1:
             wait = _retry_delay(last_error, attempt)
             print(f"  ... LLM busy/rate-limited, retrying in {wait:.0f}s", file=sys.stderr, flush=True)
@@ -97,8 +99,11 @@ def gemini_model_candidates(models: list[dict[str, Any]]) -> list[str]:
         (n for n in names if "flash" in n and "lite" not in n and not any(w in n for w in skip)), reverse=True
     )
     lite = sorted((n for n in names if "flash" in n and "lite" in n and not any(w in n for w in skip)), reverse=True)
+    # Pinned names first; moving aliases ('-latest') point at heavier models that can be slow, so they go last.
+    pinned = [x for x in flash if "latest" not in x]
+    aliases = [x for x in flash if "latest" in x]
     ordered: list[str] = []
-    for n in [x for x in flash if "preview" not in x] + flash + lite + sorted(names, reverse=True):
+    for n in [x for x in pinned if "preview" not in x] + pinned + lite + aliases + sorted(names, reverse=True):
         if n not in ordered:
             ordered.append(n)
     if not ordered:
@@ -340,7 +345,7 @@ class GeminiProvider:
                 return _post_json(url, headers, payload)
             except RuntimeError as exc:
                 tried += 1
-                retryable = any(code in str(exc) for code in ("HTTP 429", "HTTP 404", "HTTP 503"))
+                retryable = any(c in str(exc) for c in ("HTTP 429", "HTTP 404", "HTTP 503", "HTTP 500", "timed out"))
                 remaining = [m for m in self._candidates if m != self.model]
                 if not (self._auto and retryable and tried < 4 and remaining):
                     raise RuntimeError(f"{exc} [model={self.model}]") from exc
