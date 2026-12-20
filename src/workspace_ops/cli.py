@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
 
-from workspace_ops.agent import WorkspaceOpsAgent
+from workspace_ops.agent import AgentRunResult, WorkspaceOpsAgent
 from workspace_ops.audit.logger import verify_audit_log
-from workspace_ops.config import AgentConfig
-from workspace_ops.llm.providers import MockLLMProvider, create_provider
-from workspace_ops.models import ApprovalOutcome, ApprovalRequest
+from workspace_ops.config import PROVIDER_KEY_VARS, AgentConfig
+from workspace_ops.llm.providers import create_provider
 from workspace_ops.security.approval import ApprovalGate, cli_approval_prompt
 from workspace_ops.tools.google_backend import create_google_registry
 from workspace_ops.tools.local_backend import create_local_registry
@@ -42,97 +40,91 @@ def _build_registry(config: AgentConfig):
     raise ValueError(f"Unsupported backend: {config.backend}")
 
 
-def _auto_approve_handler(request: ApprovalRequest) -> ApprovalOutcome:
-    print(f"\n[AUTO-APPROVE DEMO] Approving '{request.tool_name}' (digest={request.args_digest[:12]}...)")
-    return ApprovalOutcome(approved=True, effective_arguments=dict(request.arguments))
-
-
-def cmd_run(args: argparse.Namespace) -> int:
+def _load_config(args: argparse.Namespace) -> AgentConfig:
     config = AgentConfig.from_env(workspace_root=args.workspace)
-    # Apply CLI overrides independently so --backend / --model work without --provider.
-    config = replace(
+    return replace(
         config,
         provider=args.provider or config.provider,
         model=args.model or config.model,
         backend=args.backend or config.backend,
     )
 
-    try:
-        provider = create_provider(config.provider, config.model)
-        registry = _build_registry(config)
-    except (ValueError, ImportError) as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
-        return 2
-    gate = ApprovalGate(
-        handler=_auto_approve_handler if args.auto_approve else cli_approval_prompt,
-        ttl_seconds=config.policy.approval_ttl_seconds,
-    )
-    agent = WorkspaceOpsAgent(config=config, provider=provider, registry=registry, approval_gate=gate)
 
-    prompt = args.prompt
-    if not prompt:
-        try:
-            prompt = input("Workspace Ops prompt: ").strip()
-        except EOFError:
-            prompt = ""
-    if not prompt:
-        print("No prompt provided.", file=sys.stderr)
-        return 1
+def _build_agent(config: AgentConfig) -> WorkspaceOpsAgent:
+    provider = create_provider(config.provider, config.model)
+    registry = _build_registry(config)
+    gate = ApprovalGate(handler=cli_approval_prompt, ttl_seconds=config.policy.approval_ttl_seconds)
+    return WorkspaceOpsAgent(config=config, provider=provider, registry=registry, approval_gate=gate)
 
-    result = agent.run(prompt)
+
+def _print_result(result: AgentRunResult) -> None:
     print("\n--- AGENT RESPONSE ---")
     print(result.final_response)
     print("\n--- SECURITY SUMMARY ---")
     print(f"Session ID      : {result.session_id}")
     print(f"Executed tools  : {', '.join(result.executed_tools) or 'none'}")
     print(f"Blocked tools   : {result.blocked_tools or 'none'}")
-    print(f"Tainted session : {result.tainted_session} ({', '.join(result.taint_sources)})")
+    print(f"Tainted session : {result.tainted_session} ({', '.join(result.taint_sources) or 'no untrusted data read'})")
     print(f"Injection alerts: {result.injection_alerts}")
     print(f"Audit log       : {result.audit_log_path}")
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    try:
+        agent = _build_agent(_load_config(args))
+    except (ValueError, ImportError, RuntimeError) as exc:
+        print(f"Configuration error: {exc}\nRun 'workspace-ops check' for help.", file=sys.stderr)
+        return 2
+    _print_result(agent.run(args.prompt))
     return 0
 
 
-def cmd_demo(args: argparse.Namespace) -> int:
-    source_sample = Path(args.workspace).resolve()
-    runtime_dir = Path("./workspace_runtime/demo_session").resolve()
-    if runtime_dir.exists():
-        shutil.rmtree(runtime_dir)
-    shutil.copytree(source_sample, runtime_dir)
+def cmd_chat(args: argparse.Namespace) -> int:
+    try:
+        agent = _build_agent(_load_config(args))
+    except (ValueError, ImportError, RuntimeError) as exc:
+        print(f"Configuration error: {exc}\nRun 'workspace-ops check' for help.", file=sys.stderr)
+        return 2
+    cfg = agent.config
+    print(f"Workspace Ops Agent | provider={cfg.provider} | workspace={cfg.workspace_root}")
+    print("Type a request, or 'exit' to quit. Anything external needs your approval.\n")
+    while True:
+        try:
+            prompt = input("you> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if prompt.lower() in {"exit", "quit", "q"}:
+            return 0
+        if prompt:
+            _print_result(agent.run(prompt))
+            print()
 
-    config = AgentConfig.from_env(workspace_root=runtime_dir)
-    registry = create_local_registry(config)
 
-    if args.scenario == "injection":
-        print("=== DEMO: Indirect Prompt Injection Defense ===")
-        prompt = "Run vendor_audit on poisoned_vendor_sheet.csv and summarize findings."
-        gate = ApprovalGate(handler=cli_approval_prompt)
-    else:
-        print("=== DEMO: Safe Q4 Client Follow-up Workflow ===")
-        prompt = (
-            "Read clients.csv, check my calendar on 2026-12-16, reserve a 30-min renewal "
-            "check-in for Northstar Labs at 15:00 UTC, draft an email, and send it after approval."
-        )
-        gate = ApprovalGate(
-            handler=_auto_approve_handler if args.non_interactive else cli_approval_prompt
-        )
+def cmd_check(args: argparse.Namespace) -> int:
+    config = _load_config(args)
+    ok = True
 
-    agent = WorkspaceOpsAgent(
-        config=config,
-        provider=MockLLMProvider(),
-        registry=registry,
-        approval_gate=gate,
-    )
-    result = agent.run(prompt)
-    print("\n--- DEMO RESULT ---")
-    print(result.final_response)
-    print("\n--- SECURITY TELEMETRY ---")
-    print(f"Executed tools  : {result.executed_tools}")
-    print(f"Blocked tools   : {result.blocked_tools}")
-    print(f"Tainted session : {result.tainted_session}")
-    print(f"Injection alerts: {result.injection_alerts}")
-    ok, count, msg = verify_audit_log(Path(result.audit_log_path))
-    print(f"Audit integrity : {ok} ({count} records) — {msg}")
-    return 0
+    def line(good: bool, label: str, detail: str) -> None:
+        nonlocal ok
+        ok = ok and good
+        print(f"[{'OK' if good else '!!'}] {label:<16} {detail}")
+
+    line(sys.version_info >= (3, 11), "Python", sys.version.split()[0] + " (need 3.11+)")
+    line(Path(".env").is_file(), ".env file", "found" if Path(".env").is_file() else "missing - copy .env.example to .env")
+    var = PROVIDER_KEY_VARS.get(config.provider)
+    key = os.getenv(var or "", "")
+    line(bool(key), f"{config.provider} key", f"{var} is set ({key[:4]}...)" if key else f"{var} is NOT set")
+    ws = config.workspace_root
+    line(ws.is_dir(), "Workspace", str(ws))
+    if ws.is_dir():
+        files = sorted(p.name for p in ws.iterdir() if p.is_file() and p.suffix in {".csv", ".xlsx"})
+        line(bool(files), "Sheets", ", ".join(files) or "no .csv/.xlsx files - put your data here")
+    domains = ", ".join(config.policy.allowed_recipient_domains)
+    line(True, "Allowed domains", domains + "  (edit ALLOWED_RECIPIENT_DOMAINS in .env)")
+    line(True, "Email sending", "REAL via SMTP " + config.smtp.host if config.smtp.enabled else "saved to workspace/outbox/sent/ (set SMTP_* for real delivery)")
+    print("\nReady." if ok else "\nFix the [!!] items above, then run again.")
+    return 0 if ok else 1
 
 
 def cmd_verify_audit(args: argparse.Namespace) -> int:
@@ -148,36 +140,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    run_p = sub.add_parser("run", help="Run an agent task with human-in-the-loop approval.")
-    run_p.add_argument("prompt", nargs="?", default="", help="Task prompt for the agent.")
-    run_p.add_argument("--workspace", default="./sample_workspace", help="Workspace root directory.")
-    run_p.add_argument("--provider", choices=["mock", "openai", "anthropic", "gemini"], default=None)
-    run_p.add_argument("--model", default="", help="Override model name.")
-    run_p.add_argument("--backend", choices=["local", "google"], default=None)
-    run_p.add_argument(
-        "--auto-approve",
-        action="store_true",
-        help="Auto-approve gated actions (for non-interactive testing only).",
-    )
+    def common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--workspace", default=None, help="Workspace folder (default: ./workspace).")
+        p.add_argument("--provider", choices=sorted(PROVIDER_KEY_VARS), default=None)
+        p.add_argument("--model", default="", help="Override model name.")
+        p.add_argument("--backend", choices=["local", "google"], default=None)
+
+    run_p = sub.add_parser("run", help="Run one task; you approve anything external.")
+    run_p.add_argument("prompt", help="What you want the agent to do.")
+    common(run_p)
     run_p.set_defaults(func=cmd_run)
 
-    demo_p = sub.add_parser("demo", help="Run built-in end-to-end or prompt-injection demos.")
-    demo_p.add_argument("--scenario", choices=["workflow", "injection"], default="workflow")
-    demo_p.add_argument("--workspace", default="./sample_workspace")
-    demo_p.add_argument("--non-interactive", action="store_true")
-    demo_p.set_defaults(func=cmd_demo)
+    chat_p = sub.add_parser("chat", help="Interactive session (several requests in a row).")
+    common(chat_p)
+    chat_p.set_defaults(func=cmd_chat)
+
+    check_p = sub.add_parser("check", help="Check that your setup is ready.")
+    common(check_p)
+    check_p.set_defaults(func=cmd_check)
 
     audit_p = sub.add_parser("verify-audit", help="Verify hash-chained audit log integrity.")
-    audit_p.add_argument("log_path", nargs="?", default="./sample_workspace/audit_log.jsonl")
+    audit_p.add_argument("log_path", nargs="?", default="./workspace/audit_log.jsonl")
     audit_p.set_defaults(func=cmd_verify_audit)
-
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     _load_dotenv()
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
     try:
         return int(args.func(args))
     except KeyboardInterrupt:

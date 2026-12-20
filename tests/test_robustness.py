@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from workspace_ops.agent import WorkspaceOpsAgent
 from workspace_ops.config import AgentConfig, SecurityPolicyConfig
 from workspace_ops.llm.base import LLMResponse
-from workspace_ops.llm.providers import MockLLMProvider, _parse_tool_args
+from workspace_ops.llm.providers import _parse_tool_args
+from tests.mock_llm import MockLLMProvider
 from workspace_ops.models import (
     ApprovalOutcome,
     ApprovalRequest,

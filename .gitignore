@@ -18,6 +18,9 @@ token.json
 *.key
 
 # Runtime artifacts
-workspace_runtime/
 audit_log.jsonl
 *.log
+
+# Agent output inside the workspace
+workspace/outbox/
+workspace/audit_log.jsonl

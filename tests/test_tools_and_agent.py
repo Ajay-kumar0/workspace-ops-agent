@@ -15,7 +15,7 @@ from workspace_ops.agent import WorkspaceOpsAgent
 from workspace_ops.audit.logger import verify_audit_log
 from workspace_ops.config import AgentConfig
 from workspace_ops.llm.base import LLMResponse
-from workspace_ops.llm.providers import MockLLMProvider
+from tests.mock_llm import MockLLMProvider
 from workspace_ops.models import ApprovalOutcome, ApprovalRequest, ToolCall
 from workspace_ops.security.approval import ApprovalBindingError, ApprovalGate
 from workspace_ops.tools.local_backend import create_local_registry
@@ -70,7 +70,7 @@ class WorkspaceToolsAndAgentTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.ws = Path(self._tmp.name) / "workspace"
-        sample = Path(__file__).resolve().parents[1] / "sample_workspace"
+        sample = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
         shutil.copytree(sample, self.ws)
         self.config = AgentConfig.from_env(workspace_root=self.ws)
         self.registry = create_local_registry(self.config)

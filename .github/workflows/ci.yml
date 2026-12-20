@@ -20,7 +20,3 @@ jobs:
         run: python -m pip install -e ".[dev]"
       - name: Run tests
         run: python -m pytest -q
-      - name: Run offline demos (no API key needed)
-        run: |
-          workspace-ops demo --scenario workflow --non-interactive
-          workspace-ops demo --scenario injection

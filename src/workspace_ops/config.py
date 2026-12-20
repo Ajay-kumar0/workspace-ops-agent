@@ -19,6 +19,24 @@ def _parse_csv_list(value: str | None) -> tuple[str, ...]:
     return tuple(item.strip().lower() for item in value.split(",") if item.strip())
 
 
+PROVIDER_KEY_VARS = {
+    "gemini": "GEMINI_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+}
+
+
+def _detect_provider() -> str:
+    """Use LLM_PROVIDER if set, otherwise the first provider that has an API key configured."""
+    explicit = os.getenv("LLM_PROVIDER", "").strip().lower()
+    if explicit:
+        return explicit
+    for name, var in PROVIDER_KEY_VARS.items():
+        if os.getenv(var):
+            return name
+    return "gemini"
+
+
 @dataclass(frozen=True)
 class SecurityPolicyConfig:
     """Explicit security guardrails enforced by the PolicyEngine."""
@@ -54,9 +72,9 @@ class SMTPConfig:
 class AgentConfig:
     """Top-level configuration for WorkspaceOpsAgent."""
 
-    workspace_root: Path = field(default_factory=lambda: Path("./sample_workspace").resolve())
+    workspace_root: Path = field(default_factory=lambda: Path("./workspace").resolve())
     audit_log_path: Path = field(default_factory=lambda: Path("./audit_log.jsonl").resolve())
-    provider: str = "mock"
+    provider: str = "gemini"
     model: str = ""
     backend: str = "local"
     max_steps: int = 10
@@ -66,7 +84,7 @@ class AgentConfig:
     @classmethod
     def from_env(cls, workspace_root: str | Path | None = None) -> AgentConfig:
         """Load configuration from environment variables with safe defaults."""
-        root = Path(workspace_root or os.getenv("WORKSPACE_ROOT", "./sample_workspace")).resolve()
+        root = Path(workspace_root or os.getenv("WORKSPACE_ROOT", "./workspace")).resolve()
         audit_path = Path(os.getenv("AUDIT_LOG_PATH", str(root / "audit_log.jsonl"))).resolve()
         domains = _parse_csv_list(os.getenv("ALLOWED_RECIPIENT_DOMAINS"))
         policy = SecurityPolicyConfig(
@@ -93,7 +111,7 @@ class AgentConfig:
         return cls(
             workspace_root=root,
             audit_log_path=audit_path,
-            provider=os.getenv("LLM_PROVIDER", "mock").lower(),
+            provider=_detect_provider(),
             model=os.getenv("LLM_MODEL", ""),
             backend=os.getenv("WORKSPACE_BACKEND", "local").lower(),
             max_steps=int(os.getenv("MAX_AGENT_STEPS", "10")),
